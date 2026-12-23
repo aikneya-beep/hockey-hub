@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from threading import Lock
 from zoneinfo import ZoneInfo
 import html
 
 from bs4 import BeautifulSoup
+from fastapi.responses import HTMLResponse
 
 import big_hockey_v57 as ska
 import nhl_source_v58 as nhl
@@ -12,7 +14,7 @@ import app_v05 as core
 import home_v44
 
 
-VERSION = "0.58.1"
+VERSION = "0.58.2"
 ska.personal_v56.VERSION = VERSION
 MSK = ZoneInfo("Europe/Moscow")
 
@@ -194,8 +196,7 @@ def _nhl_panel(data: dict) -> str:
     current_season = _season_label(data.get("current_season_id"))
     mode = "текущий сезон" if data.get("is_current") else f"статистика {stat_season} · расписание {current_season}"
 
-    return f'''<section class="big-mode-panel nhl-panel" data-mode-panel="nhl">
-      <header class="nhl-head">
+    return f'''<header class="nhl-head">
         <div><div class="nhl-kicker">NHL · НАШИ</div><h2>Россияне в НХЛ</h2><p>Текущие ростеры клубов + официальный контекст NHL. До старта регулярки статистика берётся из последнего завершённого сезона.</p></div>
         <div class="nhl-season"><b>{_esc(mode)}</b><span>{len(players)} игроков · {len(teams)} клубов</span></div>
       </header>
@@ -215,15 +216,29 @@ def _nhl_panel(data: dict) -> str:
       <article class="big-card nhl-roster-card">
         <div class="card-head"><h3>Все россияне в текущих ростерах</h3><span>{len(players)} игроков</span></div>
         <div class="nhl-roster-grid">{_roster(data)}</div>
-      </article>
-    </section>'''
+      </article>'''
+
+
+_nhl_lock = Lock()
+
+
+@core.app.get("/big-hockey/nhl", response_class=HTMLResponse)
+def nhl_fragment():
+    # One cold roster fetch can fan out into dozens of network requests.
+    # Keep it off startup and the SKA page, and share the source cache.
+    with _nhl_lock:
+        try:
+            data = nhl.load_russians(datetime.now(timezone.utc))
+            if data.get("players"):
+                return _nhl_panel(data)
+        except Exception as exc:
+            print(f"[nhl] panel unavailable: {type(exc).__name__}", flush=True)
+    return HTMLResponse("Данные НХЛ временно недоступны.", status_code=503)
 
 
 def render_big_hockey_v58() -> str:
     page = ska.render_big_hockey_v57()
     soup = BeautifulSoup(page, "html.parser")
-
-    data = nhl.load_russians(datetime.now(timezone.utc))
 
     tabs = soup.select_one(".big-tabs")
     if tabs:
@@ -244,7 +259,13 @@ def render_big_hockey_v58() -> str:
         wrapper.append(system.extract())
         for panel in list(soup.select(".team-detail")):
             wrapper.append(panel.extract())
-        footer.insert_before(BeautifulSoup(_nhl_panel(data), "html.parser"))
+        footer.insert_before(BeautifulSoup('''
+          <section class="big-mode-panel nhl-panel" data-mode-panel="nhl" aria-live="polite">
+            <header class="nhl-head"><div><h2>Россияне в НХЛ</h2>
+              <p role="status">Загружаем составы и расписание…</p></div>
+              <button type="button" hidden>Повторить</button>
+            </header>
+          </section>''', "html.parser"))
 
     hero_p = soup.select_one(".big-hero p")
     if hero_p:
@@ -281,10 +302,32 @@ def render_big_hockey_v58() -> str:
 (()=>{
   const buttons=[...document.querySelectorAll('.big-mode[data-mode]')];
   const panels=[...document.querySelectorAll('.big-mode-panel[data-mode-panel]')];
+  const nhl=panels.find(p=>p.dataset.modePanel==='nhl');
+  const retry=nhl?.querySelector('button');
+  async function loadNhl(){
+    if(!nhl || nhl.dataset.loaded || nhl.getAttribute('aria-busy')==='true') return;
+    nhl.setAttribute('aria-busy','true');
+    retry.hidden=true;
+    const status=nhl.querySelector('[role=status]');
+    status.textContent='Загружаем составы и расписание…';
+    try {
+      const response=await fetch('/big-hockey/nhl');
+      if(!response.ok) throw new Error();
+      nhl.innerHTML=await response.text();
+      nhl.dataset.loaded='yes';
+    } catch {
+      status.textContent='Данные НХЛ временно недоступны.';
+      retry.hidden=false;
+    } finally {
+      nhl.setAttribute('aria-busy','false');
+    }
+  }
+  retry?.addEventListener('click',loadNhl);
   function activate(mode, updateHash=true){
     if(!panels.some(p=>p.dataset.modePanel===mode)) mode='ska';
     buttons.forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));
     panels.forEach(p=>p.classList.toggle('active',p.dataset.modePanel===mode));
+    if(mode==='nhl') loadNhl();
     if(updateHash){
       try{history.replaceState(null,'',mode==='ska'?location.pathname:'#'+mode)}catch(e){}
     }
@@ -300,29 +343,5 @@ def render_big_hockey_v58() -> str:
 
 
 home_v44.render_big_hockey_v44 = render_big_hockey_v58
-core.app.version = "0.58.1"
+core.app.version = VERSION
 app = core.app
-
-
-def _startup_smoke_v58() -> None:
-    data = nhl.load_russians(datetime.now(timezone.utc))
-    players = data.get("players") or []
-    teams = {p.get("team") for p in players if p.get("team")}
-    if len(players) < 10 or len(teams) < 5:
-        raise RuntimeError(
-            f"v0.58 NHL source too small: players={len(players)} teams={len(teams)} "
-            f"roster_source={data.get('roster_source')} errors={data.get('errors')}"
-        )
-    page = render_big_hockey_v58()
-    required = ("СКА-система", "НХЛ: Наши", "Россияне в НХЛ", "Все россияне в текущих ростерах")
-    missing = [x for x in required if x not in page]
-    if missing:
-        raise RuntimeError(f"v0.58 smoke missing: {missing}")
-    print(
-        f"[v58-smoke] big-hockey: OK chars={len(page)} "
-        f"players={len(players)} teams={len(teams)} stat_season={data.get('season_id')}",
-        flush=True,
-    )
-
-
-_startup_smoke_v58()

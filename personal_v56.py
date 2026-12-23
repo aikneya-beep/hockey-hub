@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from io import BytesIO
+from threading import Thread
 import html
 from urllib.parse import quote
 
@@ -30,11 +31,6 @@ CLOSET = closet_v48.STORE
 DEV = DevelopmentStore()
 MEMORY = MemoryStore()
 MAX_MEMORY_PHOTOS = 20
-
-# Stores bootstrap. Personal schema must exist before development adds session links.
-PERSONAL.load()
-DEV.load()
-MEMORY.load()
 
 
 def _esc(value) -> str:
@@ -73,6 +69,20 @@ def _safe_redirect_error(path: str, exc: Exception, anchor: str = ""):
     return RedirectResponse(f"{path}{sep}error={quote(message)}{anchor}", status_code=303)
 
 
+def _storage_notice() -> str:
+    return ('<p role="status" style="line-height:1.5;color:#d9bd87">'
+            'Только чтение. Показаны стартовые данные. Полная история временно недоступна.</p>')
+
+
+def _unavailable_page(tab: str, title: str) -> str:
+    return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>{title} · Hockey Hub</title><style>{COMMON_CSS}{TABS_CSS}</style></head>
+    <body><main class="hub-shell">{topbar("mine")}<h1>{title}</h1>{_tabs(tab)}
+    <p role="status">Хранилище временно недоступно. Просмотр и сохранение записей приостановлены.</p>
+    <a href="">Попробовать снова</a></main></body></html>'''
+
+
 def _tabs(active: str) -> str:
     items = [
         ("me", "Я", "/my-hockey"),
@@ -101,8 +111,14 @@ TABS_CSS = r"""
 
 def _bootstrap_session_homework() -> None:
     try:
+        # The homework foreign key requires the personal schema. No database
+        # operation should block application import or the first public request.
         pdata = PERSONAL.load()
+        if pdata["storage"]["read_only"]:
+            return
         ddata = DEV.load()
+        if ddata.get("error"):
+            return
         linked = {x.get("session_id") for x in ddata.get("homework") or [] if x.get("session_id")}
         for session in pdata.get("sessions") or []:
             sid = session.get("id")
@@ -115,7 +131,11 @@ def _bootstrap_session_homework() -> None:
         print(f"[v56] homework migration skipped: {type(exc).__name__}: {exc}", flush=True)
 
 
-_bootstrap_session_homework()
+@core.app.on_event("startup")
+def start_homework_sync() -> None:
+    if PERSONAL.enabled:
+        Thread(target=_bootstrap_session_homework, daemon=True).start()
+
 
 _original_add_session = PERSONAL.add_session
 
@@ -278,10 +298,12 @@ _base_personal_renderer = personal_base.render_personal_page
 
 
 def render_personal_v56(saved: bool = False, error: str | None = None) -> str:
-    page = _base_personal_renderer(saved=saved, error=error)
+    # All renderer layers must use the same rows when matching IDs to forms.
+    with PERSONAL.snapshot() as pdata:
+        page = _base_personal_renderer(saved=saved, error=error)
     soup = BeautifulSoup(page, "html.parser")
-    pdata = PERSONAL.load()
-    ddata = DEV.load()
+    read_only = pdata["storage"]["read_only"]
+    ddata = {} if read_only else DEV.load()
     sessions = sorted(pdata.get("sessions") or [], key=lambda x: x.get("date", ""), reverse=True)
     tests = pdata.get("tests") or []
     notes = sorted(pdata.get("coach_notes") or [], key=lambda x: x.get("date", ""), reverse=True)
@@ -374,7 +396,15 @@ def render_personal_v56(saved: bool = False, error: str | None = None) -> str:
     </section>'''
 
     benchmark = soup.select_one("section.benchmark-row")
-    if benchmark:
+    if read_only:
+        for form in soup.select("section.training-form"):
+            form.decompose()
+    elif ddata.get("error"):
+        if benchmark:
+            benchmark.insert_before(BeautifulSoup(
+                '<p class="flash warn">Цели и домашние задания временно недоступны.</p>', "html.parser"
+            ))
+    elif benchmark:
         benchmark.insert_before(BeautifulSoup(dev_html, "html.parser"))
     else:
         form = soup.select_one("section.training-form")
@@ -384,13 +414,15 @@ def render_personal_v56(saved: bool = False, error: str | None = None) -> str:
     rows = soup.select(".history-row")
     for row, session in zip(rows, sessions[:8]):
         sid = session.get("id")
+        if read_only or sid is None:
+            continue
         coach = next((x.get("text") or "" for x in notes if x.get("session_id") == sid), "")
         lap1 = next((x.get("seconds") for x in tests if x.get("session_id") == sid and x.get("direction") == "Направление 1"), "")
         lap2 = next((x.get("seconds") for x in tests if x.get("session_id") == sid and x.get("direction") == "Направление 2"), "")
         row.append(BeautifulSoup(_session_edit_form(
             session, coach,
-            "" if lap1 == "" else f"{float(lap1):.2f}",
-            "" if lap2 == "" else f"{float(lap2):.2f}",
+            "" if lap1 in ("", None) else f"{float(lap1):.2f}",
+            "" if lap2 in ("", None) else f"{float(lap2):.2f}",
         ), "html.parser"))
 
     # Form wording: homework now feeds the single development task list.
@@ -461,6 +493,7 @@ def render_environment_v56() -> str:
 </style></head><body><main class="hub-shell">{topbar("mine")}
 <section class="env-hero"><div><div class="hub-eyebrow">Мой хоккей</div><h1>Моя хоккейная среда</h1><p>Тренер, команды и люди вокруг моего хоккея — без превращения страницы в ещё один спортивный scoreboard.</p></div><div class="env-code"><b>ЛЮДИ / КОМАНДЫ / КОНТЕКСТ</b>личный хоккейный круг</div></section>
 {_tabs("environment")}
+{_storage_notice() if pdata["storage"]["read_only"] else ""}
 <article class="coach-card"><div class="coach-kicker">Мой тренер</div><h2>Артём Кунаев</h2><div class="coach-role">тренер · главный тренер «Эскулапа»</div><div class="coach-focus-grid">
 <div class="focus-box"><span>Текущий фокус</span><b>{_esc(latest.get("text") if latest else "Новый комментарий пока не записан.")}</b><em>{_date_label(latest.get("date")) if latest else "—"}</em></div>
 <div class="focus-box"><span>Предыдущий устойчивый фокус</span><b>{_esc(previous.get("text") if previous else "История ещё только собирается.")}</b><em>{_date_label(previous.get("date")) if previous else "—"}</em></div>
@@ -533,9 +566,12 @@ _base_closet_renderer = closet_v48.render_closet
 
 
 def render_closet_v56(saved: str | None = None, error: str | None = None) -> str:
-    page=_base_closet_renderer(saved=saved,error=error)
-    soup=BeautifulSoup(page,"html.parser")
-    data=CLOSET.load(); items=data.get("items") or []; wishlist=data.get("wishlist") or []
+    data = CLOSET.load()
+    if not data["storage"]["enabled"] or data["storage"]["error"]:
+        return _unavailable_page("closet", "Хоккейный шкаф")
+    items, wishlist = data["items"], data["wishlist"]
+    page = _base_closet_renderer(saved=saved, error=error)
+    soup = BeautifulSoup(page, "html.parser")
     eyebrow=soup.select_one(".closet-hero .hub-eyebrow")
     if eyebrow: eyebrow.string="Мой хоккей"
     old_tabs=soup.select_one(".mine-tabs")
@@ -637,7 +673,17 @@ def _memory_cards(matches: list[dict]) -> str:
 
 
 def render_memory_v56(season: str | None=None,saved:int=0,error:str|None=None)->str:
-    all_data=MEMORY.load(); seasons=all_data.get("seasons") or []; today=datetime.now(core.MOSCOW).date(); current=season_for_date(today); selected=(season or "").strip() or (seasons[0] if seasons else current); data=MEMORY.load(selected); matches=data.get("matches") or []
+    all_data = MEMORY.load()
+    if all_data.get("error"):
+        return _unavailable_page("memory", "Память")
+    seasons = all_data.get("seasons") or []
+    today = datetime.now(core.MOSCOW).date()
+    current = season_for_date(today)
+    selected = (season or "").strip() or (seasons[0] if seasons else current)
+    data = MEMORY.load(selected)
+    matches = data.get("matches") or []
+    if data.get("error"):
+        return _unavailable_page("memory", "Память")
     season_values=sorted(set([*seasons,current]),reverse=True)
     chips="".join(f'<a class="season-chip{" active" if x==selected else ""}" href="/my-hockey/memory?season={quote(x)}">{_esc(x)}</a>' for x in season_values)
     flash=f'<div class="memory-flash error">{_esc(error)}</div>' if error else ('<div class="memory-flash success">Воспоминание сохранено.</div>' if saved else '')
@@ -716,7 +762,10 @@ _base_home_renderer=core.render_page
 
 
 def _home_personal_html()->str:
-    pdata=PERSONAL.load(); ddata=DEV.load(); sessions=sorted(pdata.get("sessions") or [],key=lambda x:x.get("date",""),reverse=True); notes=sorted(pdata.get("coach_notes") or [],key=lambda x:x.get("date",""),reverse=True); goals=_active(ddata.get("goals") or []); hw=_active(ddata.get("homework") or [])
+    pdata = PERSONAL.load()
+    if pdata["storage"]["read_only"]:
+        return _storage_notice()
+    ddata=DEV.load(); sessions=sorted(pdata.get("sessions") or [],key=lambda x:x.get("date",""),reverse=True); notes=sorted(pdata.get("coach_notes") or [],key=lambda x:x.get("date",""),reverse=True); goals=_active(ddata.get("goals") or []); hw=_active(ddata.get("homework") or [])
     latest=sessions[0] if sessions else {}; focus=notes[0] if notes else {}
     dated=[x for x in goals if x.get("target_date")]; checkpoint=sorted(dated,key=lambda x:x.get("target_date"))[0] if dated else (goals[0] if goals else None)
     return f'''<div class="home-personal-grid"><a class="home-personal-item primary" href="/my-hockey"><span>ПОСЛЕДНЯЯ ТРЕНИРОВКА</span><b>{_esc(latest.get("type") or "Пока нет записей")}</b><em>{_date_label(latest.get("date")) if latest else "—"}{f' · нагрузка {latest.get("load")}/10' if latest.get("load") is not None else ''}</em></a><a class="home-personal-item" href="/my-hockey/environment"><span>ФОКУС ТЁМЫ</span><b>{_esc(focus.get("text") or "Новый комментарий пока не записан")}</b></a><a class="home-personal-item counter" href="/my-hockey#development"><span>В РАБОТЕ</span><strong>{len(goals)} <i>целей</i> · {len(hw)} <i>ДЗ</i></strong></a><a class="home-personal-item" href="/my-hockey#development"><span>КОНТРОЛЬНАЯ ТОЧКА</span><b>{_esc(checkpoint.get("title") if checkpoint else "Пока не задана")}</b></a></div>'''
@@ -910,30 +959,3 @@ def memory_photo(photo_id:int):
 
 core.app.version="0.56.1"
 app=core.app
-
-
-def _startup_smoke_v56() -> None:
-    checks = (
-        ("player", lambda: render_personal_v56()),
-        ("environment", render_environment_v56),
-        ("closet", lambda: render_closet_v56()),
-        ("memory", lambda: render_memory_v56()),
-    )
-    for name, fn in checks:
-        page = fn()
-        if not isinstance(page, str) or "<html" not in page.lower():
-            raise RuntimeError(f"v0.56 smoke render failed: {name}")
-        print(f"[v56-smoke] {name}: OK chars={len(page)}", flush=True)
-
-    paths = {getattr(route, "path", None) for route in core.app.routes}
-    required = {
-        "/", "/big-hockey", "/my-hockey", "/my-hockey/environment",
-        "/my-hockey/closet", "/my-hockey/memory", "/login",
-    }
-    missing = sorted(required - paths)
-    if missing:
-        raise RuntimeError(f"v0.56 missing routes: {missing}")
-    print(f"[v56-smoke] routes: OK count={len(required)}", flush=True)
-
-
-_startup_smoke_v56()

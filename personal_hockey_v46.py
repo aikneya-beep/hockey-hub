@@ -73,13 +73,13 @@ def render_personal_page_v46(saved: bool = False, error: str | None = None) -> s
     today = datetime.now(core.MOSCOW).date().isoformat()
     disabled = "" if db_ready else " disabled"
 
-    if saved:
+    if not db_ready:
+        flash = ('<div class="flash warn" role="status">Только чтение. Показаны стартовые данные. '
+                 'Полная история и сохранение тренировок временно недоступны.</div>')
+    elif saved:
         flash = '<div class="flash success">Тренировка сохранена · данные и график обновлены.</div>'
     elif error:
         flash = f'<div class="flash error">Не удалось сохранить: {_esc(error)}</div>'
-    elif not db_ready:
-        reason = _esc(storage.get("error") or "DATABASE_URL не подключён")
-        flash = f'<div class="flash warn">PostgreSQL недоступен: {reason}</div>'
     else:
         flash = '<div class="flash ready"><span></span>PostgreSQL подключён · история сохраняется постоянно.</div>'
 

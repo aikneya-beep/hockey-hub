@@ -26,11 +26,14 @@ def _cached(key: str, ttl: int, loader):
     now = time.time()
     with _lock:
         hit = _cache.get(key)
-        if hit and now - hit[0] < ttl:
+        if hit and now < hit[0]:
             return hit[1]
     value = loader()
+    # An outage must not poison the 4-6 hour statistics/roster cache.
+    if not value or (isinstance(value, dict) and value.get("errors")):
+        ttl = min(ttl, 30)
     with _lock:
-        _cache[key] = (now, value)
+        _cache[key] = (time.time() + ttl, value)
     return value
 
 

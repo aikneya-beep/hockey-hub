@@ -25,10 +25,8 @@ def refresh_all_v34() -> None:
 
 core.refresh_all = refresh_all_v34
 
-# Best-effort initial mirror. With no DATABASE_URL this is an intentional no-op.
-with core.LOCK:
-    _initial_games = list(core.GAMES.values())
-STORE.mirror(core.TEAMS, _initial_games)
+# refresh_loop_v40 calls refresh_all on its background thread immediately.
+# Do not open a second connection during import.
 
 
 @core.app.get("/api/v1/storage")
@@ -36,7 +34,8 @@ def api_storage():
     status = STORE.status()
     return {
         **status,
-        "mode": "postgres_mirror" if status["enabled"] else "in_memory_only",
+        "mode": "postgres_mirror" if status["connected"] else "in_memory_only",
+        "error": "Хранилище недоступно" if status["error"] else None,
         "reads_from": "in_memory",
         "migration_phase": "mirror_and_verify",
     }

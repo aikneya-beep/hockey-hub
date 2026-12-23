@@ -11,7 +11,8 @@ from urllib.parse import quote, urlparse
 
 import psycopg
 from fastapi import Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, PlainTextResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 import app_v05 as core
 from design_system_v46 import COMMON_CSS, topbar
@@ -217,13 +218,33 @@ def _set_session(response: RedirectResponse) -> None:
 _PROTECTED_EXACT = {"/refresh", "/debug", "/docs", "/redoc", "/openapi.json"}
 
 
+def _storage_unavailable() -> HTMLResponse:
+    return HTMLResponse(f'''<!doctype html><html lang="ru"><head>
+      <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>Мой хоккей · Hockey Hub</title><style>{COMMON_CSS}
+      .notice{{max-width:34rem;margin:10vh auto;padding:1.75rem;line-height:1.55}}
+      .notice h1{{margin:.5rem 0;font-size:1.7rem;line-height:1.2}}
+      .notice p{{color:var(--hub-silver)}}.notice a{{display:inline-block;margin:1rem 1rem 0 0}}
+      </style></head><body><main class="hub-shell">{topbar("mine")}
+      <section class="hub-card notice"><div class="hub-eyebrow">Мой хоккей</div>
+      <h1>Личный раздел временно недоступен</h1>
+      <p>Нет связи с хранилищем. Вход и сохранение записей приостановлены.
+      Календарь и результаты матчей доступны на главной.</p>
+      <a href="/">На главную</a><a href="/login">Попробовать снова</a></section>
+      </main></body></html>''', status_code=503, headers={"Cache-Control": "no-store"})
+
+
 @core.app.middleware("http")
 async def private_area_guard(request: Request, call_next):
     path = request.url.path
-    protected = path.startswith("/my-hockey") or path in _PROTECTED_EXACT
+    personal_api = path.startswith("/api/v1/personal-hockey")
+    protected = path.startswith("/my-hockey") or personal_api or path in _PROTECTED_EXACT
     authenticated = verify_session_token(request.cookies.get(COOKIE_NAME))
 
     if protected and not authenticated:
+        if personal_api:
+            return JSONResponse({"detail": "Требуется вход"}, status_code=401,
+                                headers={"Cache-Control": "no-store"})
         if request.method in {"GET", "HEAD"}:
             destination = path
             if request.url.query:
@@ -234,8 +255,19 @@ async def private_area_guard(request: Request, call_next):
     if protected and request.method not in {"GET", "HEAD", "OPTIONS"}:
         if not _same_origin(request):
             return PlainTextResponse("CSRF check failed", status_code=403)
+        if path.startswith("/my-hockey"):
+            # An existing cookie can outlive a disconnected or replaced DB.
+            try:
+                configured = await run_in_threadpool(STORE.get_password_hash)
+            except Exception:
+                return _storage_unavailable()
+            if not configured:
+                return _storage_unavailable()
 
-    return await call_next(request)
+    response = await call_next(request)
+    if protected:
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @core.app.get("/login", response_class=HTMLResponse)
@@ -244,8 +276,8 @@ def login_page(request: Request, next: str = "/my-hockey"):
         return RedirectResponse(_safe_next(next), status_code=303)
     try:
         configured = STORE.get_password_hash() is not None
-    except Exception as exc:
-        return HTMLResponse(_auth_page(mode="login", message=f"Хранилище авторизации недоступно: {type(exc).__name__}"), status_code=503)
+    except Exception:
+        return _storage_unavailable()
     if not configured:
         return RedirectResponse("/setup", status_code=303)
     return _auth_page(mode="login", next_path=_safe_next(next))
@@ -258,8 +290,8 @@ def login_submit(request: Request, password: str = Form(...), next_path: str = F
         return HTMLResponse(_auth_page(mode="login", message="Слишком много попыток. Попробуй через 15 минут.", next_path=_safe_next(next_path)), status_code=429)
     try:
         encoded = STORE.get_password_hash()
-    except Exception as exc:
-        return HTMLResponse(_auth_page(mode="login", message=f"Хранилище авторизации недоступно: {type(exc).__name__}", next_path=_safe_next(next_path)), status_code=503)
+    except Exception:
+        return _storage_unavailable()
     if not verify_password(password, encoded):
         _record_failure(key)
         return HTMLResponse(_auth_page(mode="login", message="Неверный пароль.", next_path=_safe_next(next_path)), status_code=401)
@@ -274,8 +306,8 @@ def setup_page(request: Request):
     try:
         if STORE.get_password_hash() is not None:
             return RedirectResponse("/login", status_code=303)
-    except Exception as exc:
-        return HTMLResponse(_auth_page(mode="setup", message=f"PostgreSQL недоступен: {type(exc).__name__}"), status_code=503)
+    except Exception:
+        return _storage_unavailable()
     if not (os.getenv("AUTH_SETUP_TOKEN") or "").strip():
         return HTMLResponse(_auth_page(mode="setup", message="Одноразовый код настройки не задан на сервере."), status_code=503)
     return _auth_page(mode="setup")
@@ -292,8 +324,8 @@ def setup_submit(
     try:
         if STORE.get_password_hash() is not None:
             return RedirectResponse("/login", status_code=303)
-    except Exception as exc:
-        return HTMLResponse(_auth_page(mode="setup", message=f"PostgreSQL недоступен: {type(exc).__name__}"), status_code=503)
+    except Exception:
+        return _storage_unavailable()
 
     expected = (os.getenv("AUTH_SETUP_TOKEN") or "").strip()
     if not expected or not hmac.compare_digest(setup_token.strip(), expected):
@@ -307,8 +339,8 @@ def setup_submit(
 
     try:
         STORE.set_password_hash(hash_password(password))
-    except Exception as exc:
-        return HTMLResponse(_auth_page(mode="setup", message=f"Не удалось сохранить пароль: {type(exc).__name__}"), status_code=503)
+    except Exception:
+        return _storage_unavailable()
 
     response = RedirectResponse(_safe_next(next_path), status_code=303)
     _set_session(response)

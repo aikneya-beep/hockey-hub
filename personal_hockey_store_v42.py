@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date
 import json
 import os
@@ -22,6 +24,7 @@ class PersonalHockeyStore:
         self._lock = Lock()
         self._schema_ready = False
         self._error: str | None = None
+        self._snapshot = ContextVar("personal_snapshot", default=None)
 
     @property
     def enabled(self) -> bool:
@@ -34,9 +37,11 @@ class PersonalHockeyStore:
             return {"profile": {}, "coach_notes": [], "sessions": [], "tests": []}
 
     def status(self) -> dict:
+        read_only = not self.enabled or self._error is not None
         return {
             "enabled": self.enabled,
-            "mode": "postgres" if self.enabled else "seed_read_only",
+            "mode": "seed_read_only" if read_only else "postgres",
+            "read_only": read_only,
             "schema_ready": self._schema_ready,
             "error": self._error,
         }
@@ -90,10 +95,27 @@ class PersonalHockeyStore:
         self._ensure_schema(conn)
         self._migrate_seed(conn)
 
+    @contextmanager
+    def snapshot(self):
+        """Reuse a single result across nested renderers, never across requests."""
+        data = self.load()
+        token = self._snapshot.set(data)
+        try:
+            yield data
+        finally:
+            self._snapshot.reset(token)
+
     def load(self) -> dict:
+        snapshot = self._snapshot.get()
+        if snapshot is not None:
+            return snapshot
         seed = self._seed()
         if not self.enabled:
             return {**seed, "storage": self.status()}
+        with self._lock:
+            return self._load_postgres(seed)
+
+    def _load_postgres(self, seed: dict) -> dict:
         try:
             with self._connect() as conn:
                 self._prepare(conn)
@@ -130,7 +152,8 @@ class PersonalHockeyStore:
                 "storage": self.status(),
             }
         except Exception as exc:
-            self._error = f"{type(exc).__name__}: {exc}"
+            self._schema_ready = False
+            self._error = type(exc).__name__
             print(f"[personal-db] load failed: {self._error}", flush=True)
             return {**seed, "storage": self.status()}
 

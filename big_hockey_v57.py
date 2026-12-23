@@ -365,17 +365,3 @@ applySpoiler();
 home_v44.render_big_hockey_v44 = render_big_hockey_v57
 core.app.version = "0.57.2"
 app = core.app
-
-
-def _startup_smoke_v57() -> None:
-    page = render_big_hockey_v57()
-    required = ("СКА", "СКА-ВМФ", "СКА-1946", "Академия СКА", "Турнирное положение")
-    missing = [label for label in required if label not in page]
-    if missing:
-        raise RuntimeError(f"v0.57 big hockey smoke missing: {missing}")
-    if "<html" not in page.lower():
-        raise RuntimeError("v0.57 big hockey smoke: invalid html")
-    print(f"[v57-smoke] big-hockey: OK chars={len(page)}", flush=True)
-
-
-_startup_smoke_v57()
