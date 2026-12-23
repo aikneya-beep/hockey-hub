@@ -3,6 +3,7 @@ import os
 import secrets
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from app import app
 import auth_v49 as auth
+import app_v05 as core
 import big_hockey_v58 as big
 import personal_v56 as personal
 
@@ -75,6 +77,54 @@ def test_public_pages_do_not_depend_on_nhl_or_postgres(offline, monkeypatch):
     assert panel.status_code == 200
     assert "Все россияне в текущих ростерах" in panel.text
     assert "Test Player" in panel.text
+
+
+def test_guest_calendar_and_refresh(offline, monkeypatch):
+    now = datetime.now(core.MOSCOW)
+    sample = [
+        core.Game("test", str(i), "КХЛ", "СКА", f"Клуб {i}", now + timedelta(days=i))
+        for i in (-2, 1, 2, 3, 5, 6, 90)
+    ]
+    monkeypatch.setattr(core, "GAMES", {i: g for i, g in enumerate(sample + [sample[-1]])})
+    soup = BeautifulSoup(offline.get("/").text, "html.parser")
+    assert soup.select_one('a[href="#calendar"]')
+    matches = soup.select("#calendar .calendar-game")
+    assert len(matches) == 6
+    assert "Клуб 90" in matches[-1].get_text()
+    assert soup.select_one('form[action="/"][method="get"] button.refresh')
+    assert offline.post("/refresh").status_code == 303
+
+
+def test_unavailable_stats_are_not_zeroes_and_club_fallback_preserves_real_zeroes(monkeypatch):
+    nhl = big.nhl
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(nhl, "_cache", {})
+    monkeypatch.setattr(nhl, "team_context", lambda *args: {})
+    monkeypatch.setattr(nhl, "current_russian_roster", lambda: [
+        {"id": 1, "name": "Skater", "team": "WSH", "position": "C"},
+        {"id": 2, "name": "Missing", "team": "WSH", "position": "D"},
+        {"id": 3, "name": "Goalie", "team": "WSH", "position": "G"},
+    ])
+    def fake_get(url, **kwargs):
+        if url.startswith(nhl.STATS_BASE):
+            assert "gameTypeId=2" in kwargs["params"]["cayenneExp"]
+            raise OSError("no league report")
+        assert url.endswith("/club-stats/WSH/20262027/2")
+        return {
+            "season": 20262027,
+            "skaters": [{"playerId": "1", "gamesPlayed": 2, "goals": 0, "assists": 0, "points": 0}],
+            "goalies": [{"playerId": 3, "gamesPlayed": 4, "wins": 2, "savePercentage": .925}],
+        }
+    monkeypatch.setattr(nhl, "_get", fake_get)
+    data = nhl.load_russians(now)
+    assert data["is_current"]
+    players = {p["id"]: p for p in data["players"]}
+    assert "2 И · 0+0 · 0 О" in big._stat_line(players[1])
+    assert "Статистика пока недоступна" in big._stat_line(players[2])
+    assert "SV% 0.925" in big._stat_line(players[3])
+    leaders = big._leaders(data)
+    assert "Skater" in leaders and "Goalie" in leaders and "Missing" not in leaders
+    assert "для 2 из 3" in big._nhl_panel(data)
 
 
 def test_guest_cannot_read_private_data(offline):

@@ -89,6 +89,32 @@ def _source_health(runs) -> str:
     return f"{good}/{total} источников"
 
 
+def _calendar(games, now) -> str:
+    # Use the same deduplicated schedule as the four cards above the fold.
+    months = ("Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+              "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь")
+    days = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+    rows = []
+    month = None
+    for game in games:
+        live = game.status == "live"
+        if game.status == "finished" or (not live and game.start_at < now):
+            continue
+        start = game.start_at.astimezone(core.MOSCOW)
+        if (start.year, start.month) != month:
+            month = (start.year, start.month)
+            rows.append(f"<h3>{months[start.month - 1]} {start.year}</h3>")
+        teams = f"{_esc(game.home_team)} — {_esc(game.away_team)}"
+        if game.source_url and game.source_url.startswith(("https://", "http://")):
+            teams = f'<a href="{_esc(game.source_url)}" target="_blank" rel="noopener">{teams} ↗</a>'
+        clock = "LIVE" if live else start.strftime("%H:%M")
+        rows.append(f'''<div class="calendar-game">
+          <time datetime="{start.isoformat()}">{start:%d.%m} · {days[start.weekday()]}</time>
+          <strong>{clock}</strong><span>{_esc(game.league)}</span><b>{teams}</b>
+        </div>''')
+    return "".join(rows) or '<p class="muted">Ближайшие матчи пока не загружены.</p>'
+
+
 def render_home_v44() -> str:
     now = datetime.now(core.MOSCOW)
     today = now.date()
@@ -146,6 +172,9 @@ def render_home_v44() -> str:
 
     date_title = now.strftime("%d.%m.%Y")
     health = _source_health(runs)
+    warming_up = len(runs) < len(core.TEAMS) and core.REFRESH_LOCK.locked()
+    if warming_up:
+        health += " · обновляем"
 
     page = f'''<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -161,16 +190,35 @@ def render_home_v44() -> str:
 body.hide-scores .score-value{{filter:blur(7px);user-select:none}}.spoiler-on{{color:#fff!important;border-color:#61718a!important}}
 @media(max-width:900px){{.event-grid{{grid-template-columns:repeat(2,1fr)}}.dashboard,.lower{{grid-template-columns:1fr}}.topbar{{grid-template-columns:auto auto}}.nav{{grid-column:1/-1;order:3;height:42px;border-top:1px solid #1b2633;overflow:auto}}.topbar{{height:auto;padding-top:14px}}.nav a.active:after{{bottom:-13px}}.actions{{justify-self:end}}}}
 @media(max-width:560px){{.shell{{padding:0 13px 48px}}.brand{{font-size:17px}}.nav{{gap:18px}}.hero{{grid-template-columns:1fr;padding-top:25px}}.datebox{{display:none}}h1{{font-size:42px}}.hero p{{font-size:14px}}.event-grid{{grid-template-columns:1fr}}.event-card{{min-height:145px}}.team-strip{{grid-template-columns:1fr 1fr}}.watch-time{{font-size:36px}}.watch h3{{max-width:100%}}.watch p{{max-width:100%}}.architecture{{grid-template-columns:1fr}}}}
+.hockey-calendar{{display:none;scroll-margin-top:16px;margin:18px 0;padding:20px}}
+.hockey-calendar:target{{display:block}}
+.hockey-calendar h3{{color:var(--silver);font-size:15px;margin:22px 0 8px}}
+.calendar-game{{display:grid;grid-template-columns:92px 60px 62px minmax(0,1fr);align-items:baseline;gap:12px;padding:12px 0;border-top:1px solid var(--line);font-size:13px;font-variant-numeric:tabular-nums}}
+.calendar-game time,.calendar-game span{{color:#97a9bb}}.calendar-game a{{color:inherit;text-decoration:none}}.calendar-game a:hover{{text-decoration:underline}}
+@media(max-width:600px){{.calendar-game{{grid-template-columns:82px 54px 1fr;gap:6px 10px}}.calendar-game b{{grid-column:1/-1}}.hockey-calendar{{padding:14px}}.hockey-calendar h2{{font-size:16px}}}}
 </style></head><body><main class="shell">
 <header class="topbar"><a class="brand" href="/">HOCKEY <span>HUB</span></a><nav class="nav"><a class="active" href="/">Главная</a><a href="/big-hockey">Большой хоккей</a><a href="/my-hockey">Мой хоккей</a></nav><div class="actions"><button class="icon-btn" id="spoilerToggle" type="button" title="Скрыть счёт">◉</button><form method="post" action="/refresh"><button class="refresh">Обновить</button></form></div></header>
 <section class="hero"><div><div class="eyebrow">Hockey Hub · v0.44 · персональный briefing</div><h1>Сегодня</h1><p>За минуту понять, что происходит в твоём хоккейном мире.</p></div><div class="datebox"><strong>{date_title}</strong><span class="status-dot"></span>{health}</div></section>
-<section class="events"><div class="section-head"><h2>Ближайшие события</h2><a href="#calendar">единый календарь →</a></div><div class="event-grid">{event_cards}</div></section>
+<section class="events" id="events"><div class="section-head"><h2>Ближайшие события</h2><a href="#calendar">единый календарь →</a></div><div class="event-grid">{event_cards}</div></section>
+<section class="card hockey-calendar" id="calendar" tabindex="-1">
+  <div class="section-head"><h2>Единый календарь · МСК</h2><a href="#events">Свернуть ↑</a></div>
+  {_calendar(games, now)}
+</section>
 <section class="dashboard"><article class="card watch"><div class="section-head"><h2>Что смотреть</h2><a href="/big-hockey">Большой хоккей →</a></div>{watch_html}</article><div class="worlds"><article class="card"><div class="world-title"><h3>Большой хоккей · СКА-система</h3><a href="/big-hockey">открыть →</a></div><div class="team-strip">{''.join(team_tiles)}</div></article><article class="card personal-box"><div class="world-title"><h3>Мой хоккей</h3><a href="/my-hockey">открыть →</a></div><div class="esk-line"><div><span>ТЁМА И КОМАНДЫ · ЭСКУЛАП</span>{esk}</div><div class="lock-note">Личные тренировки и прогресс перенесём сюда после включения авторизации.</div></div></article></div></section>
 <section class="lower"><article class="card"><div class="section-head"><h2>Последние результаты</h2><a href="/big-hockey">весь хоккей →</a></div>{''.join(news_rows)}</article><article class="card"><div class="section-head"><h2>Два мира одной системы</h2><span></span></div><div class="architecture"><a class="arch-link big" href="/big-hockey"><strong>Большой хоккей</strong><span>СКА · НХЛ · международный хоккей · новости · история</span></a><a class="arch-link mine" href="/my-hockey"><strong>Мой хоккей</strong><span>Я · Тёма и команды · хоккейный шкаф · память</span></a></div></article></section>
 <footer class="footer"><span>Hockey Hub · личная хоккейная операционная система</span><span>Большой хоккей + Мой хоккей</span></footer>
 </main><script>
 const key='hockeyHubSpoilersHidden';const btn=document.getElementById('spoilerToggle');function applySpoilers(){{let hidden=false;try{{hidden=localStorage.getItem(key)==='1'}}catch(e){{}}document.body.classList.toggle('hide-scores',hidden);btn?.classList.toggle('spoiler-on',hidden);if(btn)btn.title=hidden?'Показать счёт':'Скрыть счёт'}}btn?.addEventListener('click',()=>{{let hidden=document.body.classList.toggle('hide-scores');try{{localStorage.setItem(key,hidden?'1':'0')}}catch(e){{}}btn.classList.toggle('spoiler-on',hidden);btn.title=hidden?'Показать счёт':'Скрыть счёт'}});applySpoilers();if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
 </script></body></html>'''
+    if warming_up:
+        # A free instance starts with an empty fixture list. Refresh this view
+        # only while the first background sync is actually in progress.
+        delay = 6000 if not runs else 20000
+        return page.replace("</body>", f"""<script>
+        setTimeout(() => {{
+          if (!document.hidden && !location.hash) location.reload();
+        }}, {delay});
+        </script></body>""", 1)
     return live_base._reload(page)
 
 

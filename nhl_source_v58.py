@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import json
 import threading
@@ -30,7 +31,9 @@ def _cached(key: str, ttl: int, loader):
             return hit[1]
     value = loader()
     # An outage must not poison the 4-6 hour statistics/roster cache.
-    if not value or (isinstance(value, dict) and value.get("errors")):
+    if not value or (isinstance(value, dict) and (
+        value.get("errors") or ("skaters" in value and not (value["skaters"] or value.get("goalies")))
+    )):
         ttl = min(ttl, 30)
     with _lock:
         _cache[key] = (time.time() + ttl, value)
@@ -62,7 +65,7 @@ def _stats(report: str, season_id: int, limit: int = 100) -> list[dict]:
         "sort": json.dumps([{"property": sort_property, "direction": "DESC"}], separators=(",", ":")),
         "start": 0,
         "limit": limit,
-        "cayenneExp": f'seasonId={season_id} and nationalityCode="RUS"',
+        "cayenneExp": f'seasonId={season_id} and gameTypeId=2 and nationalityCode="RUS"',
     }
     payload = _get(f"{STATS_BASE}/{report}", params=params)
     return payload.get("data") or []
@@ -88,7 +91,8 @@ def russian_stats(now: datetime | None = None) -> dict:
         except Exception as exc:
             errors.append(f"current goalies: {type(exc).__name__}: {exc}")
 
-        if not skaters and not goalies:
+        # A failed request in mid-season must not change the year of the leaderboard.
+        if not skaters and not goalies and 7 <= now.month <= 9:
             used = previous_season_id(current)
             try:
                 skaters = _stats("skater/summary", used)
@@ -146,7 +150,7 @@ def player_rows(stats_payload: dict) -> list[dict]:
             "wins": row.get("wins"),
             "losses": row.get("losses"),
             "ot_losses": row.get("otLosses"),
-            "save_pct": row.get("savePct"),
+            "save_pct": row.get("savePct", row.get("savePercentage")),
             "gaa": row.get("goalsAgainstAverage"),
             "shutouts": row.get("shutouts"),
         })
@@ -188,7 +192,6 @@ def club_roster(team: str) -> dict:
 
 def current_russian_roster() -> list[dict]:
     def load():
-        from concurrent.futures import ThreadPoolExecutor, as_completed
         rows: list[dict] = []
 
         def one(team: str):
@@ -226,11 +229,47 @@ def current_russian_roster() -> list[dict]:
     return _cached("current-russian-roster", 60 * 60 * 6, load)
 
 
+def _club_stats(team: str, season_id: int) -> list[dict]:
+    """Regular-season club totals when the league-wide report is missing."""
+    def load():
+        try:
+            data = _get(f"{WEB_BASE}/club-stats/{team}/{season_id}/2", timeout=6)
+            if str(data.get("season", season_id)) != str(season_id):
+                return []
+            return player_rows(data)
+        except Exception as exc:
+            print(f"[nhl] stats {team}: {type(exc).__name__}", flush=True)
+            return []
+
+    return _cached(f"club-stats-{team}-{season_id}", 60 * 60, load)
+
+
+def _fill_missing_stats(players: list[dict], season_id: int) -> None:
+    """Keep actual zeroes and use only matches for this team, season and player."""
+    missing = {}
+    for player in players:
+        if player.get("gp") is None and player.get("team") and player.get("id"):
+            missing.setdefault(player["team"], {})[str(player["id"])] = player
+    if not missing:
+        return
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {pool.submit(_club_stats, team, season_id): team for team in missing}
+        for future in as_completed(futures):
+            by_id = missing[futures[future]]
+            for row in future.result():
+                player = by_id.get(str(row.get("id")))
+                if not player or row["kind"] != player["kind"] or row.get("gp") is None:
+                    continue
+                for key in ("gp", "goals", "assists", "points", "wins", "save_pct"):
+                    player[key] = row.get(key)
+                player["club_stats"] = True
+
+
 def merge_current_roster_with_stats(roster: list[dict], stats_rows: list[dict]) -> list[dict]:
-    by_id = {row.get("id"): row for row in stats_rows if row.get("id") is not None}
+    by_id = {str(row["id"]): row for row in stats_rows if row.get("id") is not None}
     result = []
     for player in roster:
-        merged = dict(by_id.get(player.get("id")) or {})
+        merged = dict(by_id.get(str(player.get("id"))) or {})
         merged.update({
             "id": player.get("id"),
             "name": player.get("name") or merged.get("name") or "—",
@@ -306,8 +345,6 @@ def team_context(players: list[dict], current_season_id: int, now: datetime | No
     contexts: dict[str, dict] = {}
 
     # Keep first render bounded: schedule requests are done only once per unique team.
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     def load(team: str):
         return team, next_game(team, current_season_id, now), recent_game(team, current_season_id, now)
 
@@ -329,6 +366,11 @@ def load_russians(now: datetime | None = None) -> dict:
     stat_rows = player_rows(stats)
     roster = current_russian_roster()
     players = merge_current_roster_with_stats(roster, stat_rows) if roster else stat_rows
+    if roster and stats["is_current"]:
+        _fill_missing_stats(players, stats["season_id"])
+    if stats["errors"]:
+        print(f"[nhl] statistics: {len(stats['errors'])} failed reports, "
+              f"{sum(p.get('gp') is not None for p in players)}/{len(players)} matched", flush=True)
     contexts = team_context(players, stats["current_season_id"], now)
     return {
         **stats,

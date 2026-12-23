@@ -14,7 +14,7 @@ import app_v05 as core
 import home_v44
 
 
-VERSION = "0.58.2"
+VERSION = "0.58.3"
 ska.personal_v56.VERSION = VERSION
 MSK = ZoneInfo("Europe/Moscow")
 
@@ -126,11 +126,18 @@ def _game_cards(data: dict) -> str:
 
 
 def _stat_line(player: dict) -> str:
+    if player.get("gp") is None:
+        return "Статистика пока недоступна"
+
+    def value(key):
+        return player[key] if player.get(key) is not None else "—"
+
+    suffix = " · за клуб" if player.get("club_stats") else ""
     if player.get("kind") == "goalie":
         save = player.get("save_pct")
         save_text = f"{float(save):.3f}" if isinstance(save, (int,float)) else "—"
-        return f'{player.get("gp") or 0} И · {player.get("wins") or 0} В · SV% {save_text}'
-    return f'{player.get("gp") or 0} И · {player.get("goals") or 0}+{player.get("assists") or 0} · {player.get("points") or 0} О'
+        return f'{value("gp")} И · {value("wins")} В · SV% {save_text}{suffix}'
+    return f'{value("gp")} И · {value("goals")}+{value("assists")} · {value("points")} О{suffix}'
 
 
 def _next_for_player(player: dict, data: dict) -> str:
@@ -156,8 +163,9 @@ def _player_card(player: dict, data: dict) -> str:
 
 
 def _leaders(data: dict) -> str:
-    skaters = [p for p in data.get("players") or [] if p.get("kind") == "skater"]
-    goalies = [p for p in data.get("players") or [] if p.get("kind") == "goalie"]
+    played = [p for p in data.get("players") or [] if (p.get("gp") or 0) > 0]
+    skaters = [p for p in played if p.get("kind") == "skater" and p.get("points") is not None]
+    goalies = [p for p in played if p.get("kind") == "goalie" and p.get("wins") is not None]
     top = sorted(skaters, key=lambda p: (-(p.get("points") or 0), -(p.get("goals") or 0), p.get("name") or ""))[:6]
     goalie_top = sorted(goalies, key=lambda p: (-(p.get("wins") or 0), -(p.get("save_pct") or 0), p.get("name") or ""))[:4]
 
@@ -194,17 +202,29 @@ def _nhl_panel(data: dict) -> str:
     goalies = [p for p in players if p.get("kind") == "goalie"]
     stat_season = _season_label(data.get("season_id"))
     current_season = _season_label(data.get("current_season_id"))
-    mode = "текущий сезон" if data.get("is_current") else f"статистика {stat_season} · расписание {current_season}"
+    mode = f"сезон {current_season}" if data.get("is_current") else f"статистика {stat_season} · расписание {current_season}"
+    coverage = sum(p.get("gp") is not None for p in players)
+    if not coverage:
+        mode = f"расписание {current_season}"
+        stat_season = "нет данных"
+    note = f"Регулярный чемпионат. Статистика доступна для {coverage} из {len(players)} игроков."
+    if any(p.get("club_stats") for p in players):
+        note += " Пометка «за клуб» учитывает только игры за нынешнюю команду."
+    roster_title = "Все россияне в текущих ростерах"
+    source_label = "В РОСТЕРАХ"
+    if data.get("roster_source") == "stats-fallback":
+        roster_title = "Россияне по данным статистики НХЛ"
+        source_label = "В СТАТИСТИКЕ"
 
     return f'''<header class="nhl-head">
-        <div><div class="nhl-kicker">NHL · НАШИ</div><h2>Россияне в НХЛ</h2><p>Текущие ростеры клубов + официальный контекст NHL. До старта регулярки статистика берётся из последнего завершённого сезона.</p></div>
+        <div><div class="nhl-kicker">NHL · НАШИ</div><h2>Россияне в НХЛ</h2><p>{_esc(note)}</p></div>
         <div class="nhl-season"><b>{_esc(mode)}</b><span>{len(players)} игроков · {len(teams)} клубов</span></div>
       </header>
 
       <div class="nhl-summary">
-        <article><span>В РОСТЕРАХ</span><strong>{len(players)}</strong><em>российских игроков</em></article>
-        <article><span>ПОЛЕВЫХ</span><strong>{len(skaters)}</strong><em>в текущих ростерах</em></article>
-        <article><span>ВРАТАРЕЙ</span><strong>{len(goalies)}</strong><em>в текущих ростерах</em></article>
+        <article><span>{source_label}</span><strong>{len(players)}</strong><em>российских игроков</em></article>
+        <article><span>ПОЛЕВЫХ</span><strong>{len(skaters)}</strong><em>нападающие и защитники</em></article>
+        <article><span>ВРАТАРЕЙ</span><strong>{len(goalies)}</strong><em>голкиперы</em></article>
         <article><span>КЛУБОВ</span><strong>{len(teams)}</strong><em>с российскими игроками</em></article>
       </div>
 
@@ -214,7 +234,7 @@ def _nhl_panel(data: dict) -> str:
       </div>
 
       <article class="big-card nhl-roster-card">
-        <div class="card-head"><h3>Все россияне в текущих ростерах</h3><span>{len(players)} игроков</span></div>
+        <div class="card-head"><h3>{roster_title}</h3><span>{len(players)} игроков</span></div>
         <div class="nhl-roster-grid">{_roster(data)}</div>
       </article>'''
 

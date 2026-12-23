@@ -787,6 +787,16 @@ def render_home_v56()->str:
             if h: h.string="Мой хоккей"
             old=card.select_one(".esk-line")
             if old: old.replace_with(BeautifulSoup(_home_personal_html(),"html.parser"))
+    else:
+        # A guest can refresh the schedule view, but cannot trigger a server sync.
+        refresh = soup.select_one('form[action="/refresh"]')
+        if refresh:
+            refresh["action"] = "/"
+            refresh["method"] = "get"
+            refresh["title"] = "Показать последние загруженные матчи"
+        lock_note = soup.select_one(".personal-box .lock-note")
+        if lock_note and PERSONAL.status()["read_only"]:
+            lock_note.string = "Нет связи с хранилищем. Вход и сохранение тренировок временно недоступны."
     footer=soup.select_one(".footer")
     if footer:
         spans=footer.find_all("span")
