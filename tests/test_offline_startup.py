@@ -3,6 +3,7 @@ import os
 import secrets
 import subprocess
 import sys
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -57,7 +58,7 @@ def offline(monkeypatch):
 
 
 def test_public_pages_do_not_depend_on_nhl_or_postgres(offline, monkeypatch):
-    monkeypatch.setattr(big.ska, "_load_table", lambda key: {"rows": [], "headers": []})
+    monkeypatch.setattr(big.ska.feature, "_fetch_standings", lambda key: {"rows": [], "headers": []})
     load = Mock(side_effect=OSError)
     monkeypatch.setattr(big.nhl, "load_russians", load)
     assert offline.get("/health").status_code == 200
@@ -77,6 +78,21 @@ def test_public_pages_do_not_depend_on_nhl_or_postgres(offline, monkeypatch):
     assert panel.status_code == 200
     assert "Все россияне в текущих ростерах" in panel.text
     assert "Test Player" in panel.text
+
+
+def test_slow_sources_do_not_block_navigation(offline, monkeypatch):
+    pending = Future()
+    monkeypatch.setattr(big.ska.standings, "request_standings", lambda key: pending)
+    monkeypatch.setattr(core, "RUNS", {})
+    with core.REFRESH_LOCK:
+        page = offline.get("/")
+    assert "schedule-update" in page.text
+    assert "location.reload()" not in page.text
+    assert "schedule-update" not in offline.get("/").text
+    page = offline.get("/big-hockey")
+    assert page.status_code == 200 and not pending.done()
+    assert "Загружаем таблицу" in page.text
+    assert "НХЛ: Наши" in page.text
 
 
 def test_guest_calendar_and_refresh(offline, monkeypatch):

@@ -210,16 +210,40 @@ body.hide-scores .score-value{{filter:blur(7px);user-select:none}}.spoiler-on{{c
 </main><script>
 const key='hockeyHubSpoilersHidden';const btn=document.getElementById('spoilerToggle');function applySpoilers(){{let hidden=false;try{{hidden=localStorage.getItem(key)==='1'}}catch(e){{}}document.body.classList.toggle('hide-scores',hidden);btn?.classList.toggle('spoiler-on',hidden);if(btn)btn.title=hidden?'Показать счёт':'Скрыть счёт'}}btn?.addEventListener('click',()=>{{let hidden=document.body.classList.toggle('hide-scores');try{{localStorage.setItem(key,hidden?'1':'0')}}catch(e){{}}btn.classList.toggle('spoiler-on',hidden);btn.title=hidden?'Показать счёт':'Скрыть счёт'}});applySpoilers();if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
 </script></body></html>'''
-    if warming_up:
-        # A free instance starts with an empty fixture list. Refresh this view
-        # only while the first background sync is actually in progress.
-        delay = 6000 if not runs else 20000
-        return page.replace("</body>", f"""<script>
-        setTimeout(() => {{
-          if (!document.hidden && !location.hash) location.reload();
-        }}, {delay});
-        </script></body>""", 1)
-    return live_base._reload(page)
+    if not warming_up and not live_base._active():
+        return page
+    # Replace public results in place. Reloading the whole page can interrupt
+    # a user's navigation, reset scroll position or close the calendar.
+    delay = (6000 if not runs else 15000) if warming_up else (live_base.LIVE_SECONDS + 5) * 1000
+    script = f'<script id="schedule-update" data-delay="{delay}">' + r"""
+    (() => {
+      async function update(delay) {
+        if (document.hidden) {
+          document.addEventListener('visibilitychange', () => update(delay), {once:true});
+          return;
+        }
+        try {
+          const response = await fetch('/', {cache:'no-store'});
+          if (response.ok) {
+            const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+            if (!doc.querySelector('#events')) return;
+            for (const selector of ['.datebox','.event-grid','#calendar','.watch',
+                                     '.team-strip','.esk-line','.lower']) {
+              const el = document.querySelector(selector);
+              const next = doc.querySelector(selector);
+              if (el && next) el.replaceChildren(...next.childNodes);
+            }
+            delay = Number(doc.querySelector('#schedule-update')?.dataset.delay);
+            if (!delay) return;
+          }
+        } catch { delay = 30000; }
+        setTimeout(() => update(delay), delay);
+      }
+      const delay = Number(document.currentScript.dataset.delay);
+      setTimeout(() => update(delay), delay);
+    })();
+    </script>"""
+    return page.replace("</body>", script + "</body>", 1)
 
 
 def render_big_hockey_v44() -> str:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from threading import Thread
-import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Lock
 
 import app_v18 as stable
 import app_v19 as prev
@@ -64,31 +64,25 @@ def render_page_v20() -> str:
 core.render_page = render_page_v20
 
 
-def _verify_standings() -> None:
-    # Wait for the web process and the regular game refresh to get going first.
-    time.sleep(7)
-    for key, meta in prev.TEAM_META.items():
-        try:
-            # Ignore cache from any accidental earlier request so startup logs tell
-            # us whether the actual source works on Render.
-            prev.STANDINGS_CACHE.pop(key, None)
-            data = prev._fetch_standings(key)
-            rows = len(data.get("rows") or [])
-            error = data.get("error")
-            print(
-                f"[verify] standings {key} ({meta['name']}): rows={rows} error={error!r}",
-                flush=True,
-            )
-        except Exception as exc:
-            print(
-                f"[verify] standings {key} ({meta['name']}): ERROR {type(exc).__name__}: {exc}",
-                flush=True,
-            )
+_standings_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="standings")
+_standings_lock = Lock()
+_pending: dict[str, Future] = {}
+
+
+def request_standings(key: str) -> Future:
+    """Share in-flight work with startup. The source handles its own cache TTL."""
+    with _standings_lock:
+        future = _pending.get(key)
+        if future is None or future.done():
+            future = _standings_pool.submit(prev._fetch_standings, key)
+            _pending[key] = future
+        return future
 
 
 @core.app.on_event("startup")
 def verify_standings_on_startup() -> None:
-    Thread(target=_verify_standings, daemon=True).start()
+    for key in prev.TEAM_META:
+        request_standings(key)
 
 
 app = core.app

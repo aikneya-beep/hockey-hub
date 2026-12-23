@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import wait
 from datetime import datetime
 import html
 
 import personal_v56
 import app_v05 as core
 import app_v19 as feature
+import app_v20 as standings
 import app_v32 as standings_logic
 import home_v44
 from design_system_v46 import COMMON_CSS, topbar
@@ -154,6 +155,8 @@ def _standings_columns(table: dict) -> list[int]:
 
 
 def _compact_standings(table: dict, team_name: str) -> str:
+    if table.get("pending"):
+        return '<div class="empty-block" role="status">Загружаем таблицу…</div>'
     rows = list(table.get("rows") or [])
     headers = list(table.get("headers") or [])
     if not rows:
@@ -212,34 +215,23 @@ def _stage_class(snapshot) -> str:
     return "regular"
 
 
-def _load_table(team_key: str) -> dict:
-    try:
-        return feature._fetch_standings(team_key)
-    except Exception as exc:
-        meta = feature.TEAM_META[team_key]
-        return {
-            "title": "Турнирная таблица",
-            "headers": [],
-            "rows": [],
-            "source": meta.get("table_url"),
-            "error": f"{type(exc).__name__}: {exc}",
-        }
-
-
 def _contexts():
     now = datetime.now(core.MOSCOW)
     games_by_key = {key: _team_games(name) for key, name, _league in TRACKED}
     tables: dict[str, dict] = {}
 
-    # First uncached visit should not wait for four sources sequentially.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = {pool.submit(_load_table, key): key for key, _name, _league in TRACKED}
-        for future in as_completed(futures):
-            key = futures[future]
-            try:
-                tables[key] = future.result()
-            except Exception as exc:
-                tables[key] = {"headers": [], "rows": [], "error": str(exc)}
+    # Do not let a cold KHL table (dozens of upstream requests) hold the page.
+    futures = {standings.request_standings(key): key for key, _, _ in TRACKED}
+    done, pending = wait(futures, timeout=0.4)
+    for future in pending:
+        tables[futures[future]] = {"headers": [], "rows": [], "pending": True}
+    for future in done:
+        key = futures[future]
+        try:
+            tables[key] = future.result()
+        except Exception as exc:
+            tables[key] = {"headers": [], "rows": [], "source": feature.TEAM_META[key].get("table_url"),
+                           "error": type(exc).__name__}
 
     out = []
     for key, name, league in TRACKED:
@@ -263,6 +255,8 @@ def _overview_tile(ctx: dict, active: bool = False) -> str:
     snap = ctx["snapshot"]
     game = ctx["next"]
     position = f"{snap.position}-е место" if snap.position else "место не определено"
+    if ctx["table"].get("pending"):
+        position = "загружаем таблицу…"
     next_text = "нет ближайшего матча"
     if game:
         next_text = ("LIVE · " if game.status == "live" else f"{game.start_at:%d.%m · %H:%M} · ") + _opponent(game, ctx["name"])
@@ -303,6 +297,8 @@ def _detail_panel(ctx: dict, active: bool = False) -> str:
 
 def render_big_hockey_v57() -> str:
     contexts, now = _contexts()
+    pending = any(ctx["table"].get("pending") for ctx in contexts) or core.REFRESH_LOCK.locked()
+    pending_attr = ' data-pending="true"' if pending else ""
     tiles = "".join(_overview_tile(ctx, i == 0) for i, ctx in enumerate(contexts))
     panels = "".join(_detail_panel(ctx, i == 0) for i, ctx in enumerate(contexts))
 
@@ -330,7 +326,7 @@ body.hide-scores .score-value:after{{content:"—:—";position:absolute;inset:0
 {topbar("big").replace("</header>", '<button class="spoiler-btn" id="spoilerToggle" type="button">◉ Не спойлерить</button></header>')}
 <section class="big-hero"><div><div class="hub-eyebrow">ВНЕШНИЙ ХОККЕЙНЫЙ МИР</div><h1>Большой хоккей</h1><p>СКА-система целиком: четыре команды, три лиги, один текущий контекст.</p></div><div class="big-hero-side"><b>СКА / ВМФ / 1946 / АКАДЕМИЯ</b>матчи · таблицы · форма · постсезон</div></section>
 <div class="big-tabs"><span class="active">СКА-система</span><span class="soon">НХЛ · следующий этап</span><span class="soon">Международный</span><span class="soon">Новости</span><span class="soon">История</span></div>
-<section class="system-grid">{tiles}</section>
+<section class="system-grid"{pending_attr}>{tiles}</section>
 {panels}
 <footer class="big-footer"><span>Hockey Hub · Большой хоккей</span><span>v{VERSION}</span></footer>
 </main><script>
@@ -357,6 +353,29 @@ spoiler.addEventListener('click',()=>{{
   try{{localStorage.setItem(spoilerKey,hidden?'1':'0')}}catch(e){{}}
 }});
 applySpoiler();
+// Keep the selected team and the NHL tab intact while the sources warm up.
+async function updateTables(remaining) {{
+  if (!remaining) return;
+  try {{
+    const response = await fetch('/big-hockey', {{cache:'no-store'}});
+    if (response.ok) {{
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      const grid = doc.querySelector('.system-grid');
+      if (!grid) return;
+      for (const el of [...buttons, ...panels]) {{
+        const attr = el.hasAttribute('data-team') ? 'data-team' : 'data-panel';
+        const next = doc.querySelector('['+attr+'="'+el.getAttribute(attr)+'"]');
+        if (next) el.replaceChildren(...next.childNodes);
+      }}
+      if (!grid.hasAttribute('data-pending')) {{
+        document.querySelector('.system-grid').removeAttribute('data-pending');
+        return;
+      }}
+    }}
+  }} catch {{ /* keep the last rendered results */ }}
+  setTimeout(()=>updateTables(remaining-1), 12000);
+}}
+if (document.querySelector('.system-grid[data-pending]')) setTimeout(()=>updateTables(12), 6000);
 </script></body></html>'''
     return page
 
