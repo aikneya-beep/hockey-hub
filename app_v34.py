@@ -6,9 +6,10 @@ import app_v33 as prev
 import app_v19 as feature
 import app_v05 as core
 from persistence import HockeyStorage
+from journal_link import journal_url
 
 core.app.version = "0.34.0"
-STORE = HockeyStorage.from_env()
+STORE = HockeyStorage("") if journal_url() else HockeyStorage.from_env()
 
 
 # Keep the proven collectors and UI as the source of truth for now. After each

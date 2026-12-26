@@ -35,7 +35,7 @@ class HockeyStorage:
     """
 
     def __init__(self, database_url: str | None = None):
-        self.database_url = (database_url or os.getenv("DATABASE_URL") or "").strip()
+        self.database_url = (database_url if database_url is not None else os.getenv("DATABASE_URL", "")).strip()
         self._lock = Lock()
         self._status = MirrorStatus(enabled=bool(self.database_url))
 

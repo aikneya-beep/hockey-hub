@@ -15,6 +15,7 @@ from PIL import Image, ImageOps
 import app_v513  # stable public/live/auth shell
 import app_v05 as core
 import auth_v49
+from journal_link import journal_url, private_navigation
 import home_v44
 import personal_hockey_v42 as personal_base
 import closet_v48
@@ -133,7 +134,7 @@ def _bootstrap_session_homework() -> None:
 
 @core.app.on_event("startup")
 def start_homework_sync() -> None:
-    if PERSONAL.enabled:
+    if PERSONAL.enabled and not journal_url():
         Thread(target=_bootstrap_session_homework, daemon=True).start()
 
 
@@ -795,7 +796,9 @@ def render_home_v56()->str:
             refresh["method"] = "get"
             refresh["title"] = "Показать последние загруженные матчи"
         lock_note = soup.select_one(".personal-box .lock-note")
-        if lock_note and PERSONAL.status()["read_only"]:
+        if lock_note and journal_url():
+            lock_note.string = "Тренировки, замеры, экипировка и воспоминания. Вход через ChatGPT."
+        elif lock_note and PERSONAL.status()["read_only"]:
             lock_note.string = "Нет связи с хранилищем. Вход и сохранение тренировок временно недоступны."
     footer=soup.select_one(".footer")
     if footer:
@@ -817,8 +820,11 @@ core.render_page=render_home_v56
 
 @core.app.middleware("http")
 async def home_auth_context(request,call_next):
+    navigation = private_navigation(request)
+    if navigation is not None:
+        return navigation
     authenticated=False
-    if request.url.path=="/":
+    if request.url.path=="/" and not journal_url():
         try: authenticated=auth_v49.verify_session_token(request.cookies.get(auth_v49.COOKIE_NAME))
         except Exception: authenticated=False
     token=_HOME_AUTH.set(authenticated)
