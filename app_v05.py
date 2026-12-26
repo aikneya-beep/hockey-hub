@@ -331,19 +331,17 @@ def fetch_team(team: Team) -> list[Game]:
 
 
 def merge_team_games(team: Team, games: list[Game]) -> None:
-    """Caller holds LOCK. The club and league use different SKA game identifiers."""
+    """Caller holds LOCK. Never mix calendar and API ids for the same SKA match."""
     if team.key == "ska" and games:
-        club = "кхл_ska_site"
-        # A returning API supersedes club data even for rescheduled matches.
-        # Do not replace verified results with the less precise fallback.
-        if games[0].source == club and any(
-            old.source == "khl_api" and team.name in (old.home_team, old.away_team)
-            for old in GAMES.values()
-        ):
-            return
-        if games[0].source in (club, "khl_api"):
-            for key, old in list(GAMES.items()):
-                if old.source == club and team.name in (old.home_team, old.away_team):
+        rank = {"ska_snapshot": 0, "ska_calendar": 1, "khl_api": 2}
+        source = games[0].source
+        if source in rank:
+            old_rows = [(key, g) for key, g in GAMES.items()
+                        if g.source in rank and team.name in (g.home_team, g.away_team)]
+            if any(rank[g.source] > rank[source] for _, g in old_rows):
+                return
+            for key, old in old_rows:
+                if old.source != "khl_api":
                     GAMES.pop(key)
     for game in games:
         GAMES[(game.source, game.source_game_id)] = game
@@ -358,7 +356,9 @@ def refresh_all() -> None:
                 games = fetch_team(team)
                 with LOCK:
                     merge_team_games(team, games)
-                    RUNS[team.key] = {"ok": True, "rows": len(games), "at": datetime.now(MOSCOW), "error": None}
+                    snapshot = bool(games and games[0].source == "ska_snapshot")
+                    RUNS[team.key] = {"ok": not snapshot, "rows": len(games), "at": datetime.now(MOSCOW),
+                                      "error": "Копия календаря от 26.12.2026" if snapshot else None}
                 print(f"[refresh] {team.name}: OK {len(games)}", flush=True)
             except Exception as exc:
                 message = f"{type(exc).__name__}: {exc}"[:300]

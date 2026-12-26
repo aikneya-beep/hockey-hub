@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from copy import copy
 from datetime import datetime, timedelta
 
 import requests
 
-from app_v17 import SKA_GAMES_URL
+import ska_calendar
 import app_v27 as api
 import app_v28 as v28
 import app_v19 as feature
@@ -23,26 +22,8 @@ def fetch_khl_with_postseason(api_base: str, league: str, wanted_name: str) -> l
             if any(g.source == "khl_api" and wanted_name in (g.home_team, g.away_team)
                    for g in core.GAMES.values()):
                 raise
-        print(f"[schedule] СКА: KHL {type(error).__name__}, trying club calendar", flush=True)
-    # Reuse the same club calendar parser as the other SKA teams. The HTML
-    # source has no game-state field, so don't treat a numeric live score as final.
-    now = datetime.now(core.MOSCOW)
-    end = feature.REGULAR_START.replace(year=feature.REGULAR_START.year + 1, month=7, day=1)
-    games = []
-    for row in core.fetch_ska_site(SKA_GAMES_URL, wanted_name, league):
-        game = copy(row)
-        if not feature.REGULAR_START <= game.start_at < end:
-            continue
-        if game.source != "кхл_ska_site":  # The v39 adapter can return its cache on failure.
-            continue
-        if game.start_at > now or (now - game.start_at < timedelta(hours=4) and not game.decision):
-            game.status = "scheduled"
-            game.home_score = game.away_score = game.decision = None
-        games.append(game)
-    if not games:
-        raise ValueError("Нет свежего календаря СКА за текущий сезон")
-    print(f"[schedule] СКА: club calendar OK {len(games)}", flush=True)
-    return sorted(games, key=lambda g: g.start_at)
+        print(f"[schedule] СКА: KHL {type(error).__name__}, trying backup", flush=True)
+    return ska_calendar.reserve(datetime.now(core.MOSCOW))
 
 
 def _ska_from_league(league: str) -> list[core.Game]:

@@ -172,6 +172,10 @@ def render_home_v44() -> str:
 
     date_title = now.strftime("%d.%m.%Y")
     health = _source_health(runs)
+    if any(g.source == "ska_snapshot" and g.start_at > now for g in games):
+        health += " · СКА по календарю от 26.12.2026, без LIVE"
+    elif any(g.source == "ska_calendar" for g in games):
+        health += " · СКА по данным «Чемпионата», без LIVE"
     warming_up = len(runs) < len(core.TEAMS) and core.REFRESH_LOCK.locked()
     if warming_up:
         health += " · обновляем"

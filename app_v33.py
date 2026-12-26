@@ -77,6 +77,8 @@ khl_results._game_from_event = _khl_game_from_event_v33
 def _backfill_home_arenas() -> None:
     with core.LOCK:
         for game in core.GAMES.values():
+            if game.source in {"ska_snapshot", "ska_calendar"}:
+                continue
             if not core.compact(game.arena or "") and game.home_team in DEFAULT_HOME_ARENAS:
                 game.arena = DEFAULT_HOME_ARENAS[game.home_team]
 

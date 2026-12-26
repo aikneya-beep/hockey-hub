@@ -14,7 +14,7 @@ import app_v05 as core
 import home_v44
 
 
-VERSION = "0.59.1"
+VERSION = "0.59.2"
 ska.personal_v56.VERSION = VERSION
 MSK = ZoneInfo("Europe/Moscow")
 
