@@ -330,6 +330,25 @@ def fetch_team(team: Team) -> list[Game]:
     return fetch_spbhl(team.url)
 
 
+def merge_team_games(team: Team, games: list[Game]) -> None:
+    """Caller holds LOCK. The club and league use different SKA game identifiers."""
+    if team.key == "ska" and games:
+        club = "кхл_ska_site"
+        # A returning API supersedes club data even for rescheduled matches.
+        # Do not replace verified results with the less precise fallback.
+        if games[0].source == club and any(
+            old.source == "khl_api" and team.name in (old.home_team, old.away_team)
+            for old in GAMES.values()
+        ):
+            return
+        if games[0].source in (club, "khl_api"):
+            for key, old in list(GAMES.items()):
+                if old.source == club and team.name in (old.home_team, old.away_team):
+                    GAMES.pop(key)
+    for game in games:
+        GAMES[(game.source, game.source_game_id)] = game
+
+
 def refresh_all() -> None:
     if not REFRESH_LOCK.acquire(blocking=False):
         return
@@ -338,8 +357,7 @@ def refresh_all() -> None:
             try:
                 games = fetch_team(team)
                 with LOCK:
-                    for game in games:
-                        GAMES[(game.source, game.source_game_id)] = game
+                    merge_team_games(team, games)
                     RUNS[team.key] = {"ok": True, "rows": len(games), "at": datetime.now(MOSCOW), "error": None}
                 print(f"[refresh] {team.name}: OK {len(games)}", flush=True)
             except Exception as exc:

@@ -65,8 +65,7 @@ def refresh_live_v43():
         try:
             games = core.fetch_team(team)
             with core.LOCK:
-                for game in games:
-                    core.GAMES[(game.source, game.source_game_id)] = game
+                core.merge_team_games(team, games)
             print(f"[live-fast] {team.name}: OK {len(games)}", flush=True)
         except Exception as exc:
             print(f"[live-fast] {team.name}: {type(exc).__name__}: {exc}", flush=True)
